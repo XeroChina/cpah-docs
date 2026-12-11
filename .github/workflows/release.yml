@@ -63,7 +63,7 @@ jobs:
 
   macos:
     name: Build macOS universal release
-    if: github.event_name == 'push' || inputs.build_macos == true
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos == true
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -110,7 +110,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: github.event_name == 'push'
-    needs: [windows, macos]
+    needs: [windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout release notes
@@ -122,23 +122,14 @@ jobs:
           name: cpah-docs-windows
           path: artifacts/windows
 
-      - name: Download macOS artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: cpah-docs-macos
-          path: artifacts/macos
-
       - name: Assemble and verify release assets
         shell: bash
         run: |
           mkdir release
           cp artifacts/windows/CPAH-Docs-*.zip release/
-          cp artifacts/macos/CPAH-Docs-*.dmg release/
-          cmp artifacts/windows/LICENSE.txt artifacts/macos/LICENSE.txt
-          cmp artifacts/windows/THIRD_PARTY_LICENSES.md artifacts/macos/THIRD_PARTY_LICENSES.md
           cp artifacts/windows/LICENSE.txt release/
           cp artifacts/windows/THIRD_PARTY_LICENSES.md release/
-          cat artifacts/windows/SHA256SUMS.txt artifacts/macos/SHA256SUMS.txt > release/SHA256SUMS.txt
+          cp artifacts/windows/SHA256SUMS.txt release/
           cd release
           sha256sum --check SHA256SUMS.txt
 
@@ -148,7 +139,6 @@ jobs:
         run: |
           gh release create "${{ github.ref_name }}" \
             release/CPAH-Docs-*.zip \
-            release/CPAH-Docs-*.dmg \
             release/LICENSE.txt \
             release/THIRD_PARTY_LICENSES.md \
             release/SHA256SUMS.txt \

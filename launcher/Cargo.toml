@@ -1,6 +1,6 @@
 [package]
 name = "cpah-docs-launcher"
-version = "1.5.3"
+version = "1.5.4"
 description = "Portable launcher for CPAH Docs"
 edition = "2024"
 rust-version = "1.97"
