@@ -565,8 +565,8 @@ async fn scan_all(
         .await
         .context("目录扫描任务执行失败")
         .and_then(|result| result);
-        let paths = match discovered {
-            Ok(paths) => paths,
+        let (paths, stem_counts) = match discovered {
+            Ok(result) => result,
             Err(error) => {
                 tracing::warn!(profile_id = %profile.id, input_root = %profile.input_dir, error = %format!("{error:#}"), "source profile scan failed; continuing other profiles");
                 continue;
@@ -575,13 +575,14 @@ async fn scan_all(
         // Queue each successful profile before scanning the next one. A missing
         // or unreadable root must not discard another profile's discovered files.
         for path in paths {
-            schedule_path(
+            schedule_path_with_stems(
                 state,
                 mineru,
                 active,
                 semaphore,
                 path,
                 ScheduleRequest::Normal,
+                Some(&stem_counts),
             )
             .await;
         }
@@ -600,7 +601,7 @@ async fn handle_path(
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Ok(());
     };
-    if metadata.file_type().is_symlink() {
+    if crate::fs_guard::is_link_or_reparse_point(&metadata) {
         return Ok(());
     }
     if metadata.is_dir() {
@@ -625,19 +626,30 @@ async fn handle_path(
         let enabled_extensions = settings.enabled_extensions;
         let excluded = relocating_directories(active).await;
         let root = path.clone();
-        let paths = tokio::task::spawn_blocking(move || {
+        let (paths, stem_counts) = tokio::task::spawn_blocking(move || {
             let _write_permit = write_permit;
             scan_profile_tree(&profile_for_scan, &root, &enabled_extensions, &excluded)
         })
         .await??;
         for source in paths {
-            schedule_path(state, mineru, active, semaphore, source, request).await;
+            schedule_path_with_stems(
+                state,
+                mineru,
+                active,
+                semaphore,
+                source,
+                request,
+                Some(&stem_counts),
+            )
+            .await;
         }
         return Ok(());
     }
     schedule_path(state, mineru, active, semaphore, path, request).await;
     Ok(())
 }
+
+type StemCountMap = std::collections::HashMap<(PathBuf, String), usize>;
 
 async fn relocating_directories(active: &SharedActivePaths) -> Vec<PathBuf> {
     active
@@ -654,11 +666,11 @@ fn scan_profile_tree(
     root: &Path,
     enabled_extensions: &[String],
     excluded: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, StemCountMap)> {
     let metadata = std::fs::symlink_metadata(root)
         .with_context(|| format!("无法读取监控目录：{}", root.display()))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Ok(Vec::new());
+    if !metadata.is_dir() || crate::fs_guard::is_link_or_reparse_point(&metadata) {
+        return Ok((Vec::new(), StemCountMap::new()));
     }
     let root = dunce::canonicalize(root)?;
     let input_root = Path::new(&profile.input_dir);
@@ -667,22 +679,36 @@ fn scan_profile_tree(
     }
 
     let mut files = Vec::new();
+    let mut stem_counts = StemCountMap::new();
     for entry in WalkDir::new(&root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| !excluded.iter().any(|path| entry.path().starts_with(path)))
+        .filter_entry(|entry| {
+            (entry.depth() == 0 || !crate::fs_guard::is_walkdir_link_or_reparse(entry))
+                && !excluded.iter().any(|path| entry.path().starts_with(path))
+        })
     {
         let entry = entry?;
+        if crate::fs_guard::is_walkdir_link_or_reparse(&entry) {
+            continue;
+        }
         if entry.file_type().is_dir() {
             mirror_source_directory(profile, entry.path())?;
-        } else if entry.file_type().is_file()
-            && is_supported(entry.path())
-            && is_enabled(entry.path(), enabled_extensions)
-        {
-            files.push(entry.into_path());
+        } else if entry.file_type().is_file() && is_supported(entry.path()) {
+            if let (Some(parent), Some(stem)) = (entry.path().parent(), entry.path().file_stem()) {
+                *stem_counts
+                    .entry((
+                        parent.to_path_buf(),
+                        stem.to_string_lossy().to_ascii_lowercase(),
+                    ))
+                    .or_insert(0) += 1;
+            }
+            if is_enabled(entry.path(), enabled_extensions) {
+                files.push(entry.into_path());
+            }
         }
     }
-    Ok(files)
+    Ok((files, stem_counts))
 }
 
 fn mirror_source_directory(profile: &WatchProfile, source: &Path) -> Result<PathBuf> {
@@ -725,10 +751,22 @@ async fn schedule_path(
     path: PathBuf,
     request: ScheduleRequest,
 ) {
+    schedule_path_with_stems(state, mineru, active, semaphore, path, request, None).await;
+}
+
+async fn schedule_path_with_stems(
+    state: &AppState,
+    mineru: &MinerUClient,
+    active: &SharedActivePaths,
+    semaphore: &Arc<Semaphore>,
+    path: PathBuf,
+    request: ScheduleRequest,
+    stem_counts: Option<&StemCountMap>,
+) {
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return;
     };
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+    if !metadata.file_type().is_file() || crate::fs_guard::is_link_or_reparse_point(&metadata) {
         return;
     }
     let Ok(path) = dunce::canonicalize(path) else {
@@ -775,7 +813,8 @@ async fn schedule_path(
         dispatch_pending(state, key, pending);
         return;
     };
-    let output = match output_path(&profile, &path) {
+    let output = match crate::converter::output_path_with_stem_counts(&profile, &path, stem_counts)
+    {
         Ok(output) => output,
         Err(error) => {
             let pending = active.lock().await.finish(&key);
@@ -832,7 +871,7 @@ async fn schedule_path(
         }
     };
     let queued_task_id = queued_task.id;
-    let defer_pdf_permit = is_pdf(&path);
+    let defer_local_permit = is_pdf(&path) || engine == ConversionEngine::Mineru;
     if state.is_paused() || !state.conversion_priority.allows(&queued_task_id) {
         let pending = active.lock().await.finish(&key);
         dispatch_pending(state, key, pending);
@@ -848,7 +887,7 @@ async fn schedule_path(
             result = async {
             let _operation_permit = control.write_permit().await?;
             let part_semaphore = semaphore.clone();
-            let _permit = if defer_pdf_permit {
+            let _permit = if defer_local_permit {
                 None
             } else {
                 Some(semaphore.acquire_owned().await?)
@@ -927,7 +966,17 @@ async fn process_path(
         crate::local_conversion::validate_source_size(path, metadata.len())?;
     }
     let source = path.to_path_buf();
-    let hash = tokio::task::spawn_blocking(move || sha256_file(&source)).await??;
+    // Bound concurrent full-file hashing for PDFs and MinerU images that deferred
+    // the local permit so bulk uploads do not flood disk I/O and Tokio's blocking pool.
+    let hash = {
+        let _hash_permit = if is_pdf(path) || default_engine(path) == Some(ConversionEngine::Mineru)
+        {
+            Some(semaphore.clone().acquire_owned().await?)
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || sha256_file(&source)).await??
+    };
     let modified_ms = metadata
         .modified()
         .ok()
@@ -942,11 +991,15 @@ async fn process_path(
         engine = ConversionEngine::Mineru;
     }
     let output = output_path(profile, path)?;
-    let previous_output = state
+    let existing_output = state
         .storage
         .find_by_source(&path.to_string_lossy())?
         .and_then(|task| task.output_path)
-        .map(PathBuf::from)
+        .map(PathBuf::from);
+    if existing_output.as_deref() != Some(output.as_path()) {
+        ensure_new_output_available(&output)?;
+    }
+    let previous_output = existing_output
         .filter(|previous| previous != &output && previous.starts_with(&profile.output_dir));
     let Some(mut task) = state.storage.prepare_task(
         profile,
@@ -988,11 +1041,13 @@ async fn process_path(
                         .context("Markdown 任务缺少输出路径")?;
                     let profile = profile.clone();
                     let write_permit = control.write_permit().await?;
-                    tokio::task::spawn_blocking(move || {
+                    let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
                         let _write_permit = write_permit;
-                        copy_markdown(&profile, &source, &output)
+                        let written = copy_markdown(&profile, &source, &output)?;
+                        sha256_file(&written)
                     })
                     .await??;
+                    state.storage.set_output_hash(&task.id, &output_hash)?;
                 } else {
                     let conversion_control = control.clone();
                     let outcome = tokio::task::spawn_blocking(move || {
@@ -1043,11 +1098,13 @@ async fn process_path(
                     let profile = profile.clone();
                     let task_for_write = task.clone();
                     let write_permit = control.write_permit().await?;
-                    tokio::task::spawn_blocking(move || {
+                    let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
                         let _write_permit = write_permit;
-                        write_artifact(&profile, &task_for_write, artifact)
+                        let written = write_artifact(&profile, &task_for_write, artifact)?;
+                        sha256_file(&written)
                     })
                     .await??;
+                    state.storage.set_output_hash(&task.id, &output_hash)?;
                 }
                 Ok(true)
             }
@@ -1210,11 +1267,7 @@ async fn run_mineru(
         drop(planning);
     }
 
-    let _direct_pdf_permit = if is_pdf {
-        Some(semaphore.clone().acquire_owned().await?)
-    } else {
-        None
-    };
+    let _cloud_permit = mineru.cloud_semaphore().acquire_owned().await?;
     if state.is_paused() || !state.conversion_priority.allows(&task.id) {
         return Ok(false);
     }
@@ -1226,7 +1279,9 @@ async fn run_mineru(
         &submission.data_id,
         JobStatus::Uploading,
     )?;
-    mineru.upload(source, &submission.upload_url).await?;
+    mineru
+        .upload(source, &submission.upload_url, &base_url)
+        .await?;
     state
         .storage
         .set_status(&task.id, JobStatus::Processing, None)?;
@@ -1255,18 +1310,20 @@ async fn run_mineru(
         .set_status(&task.id, JobStatus::Downloading, None)?;
     let stage_dir = parent_work_dir(state, &task.id).join("single");
     mineru
-        .download_to_stage(&result, &stage_dir, control)
+        .download_to_stage(&result, &stage_dir, &base_url, control)
         .await?;
     verify_mineru_source_hash(state, task).await?;
     let profile = profile.clone();
     let task = task.clone();
     let task_id = task.id.clone();
     let write_permit = control.write_permit().await?;
-    tokio::task::spawn_blocking(move || {
+    let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
         let _write_permit = write_permit;
-        write_staged_mineru_artifact(&profile, &task, &stage_dir)
+        let written = write_staged_mineru_artifact(&profile, &task, &stage_dir)?;
+        sha256_file(&written)
     })
     .await??;
+    state.storage.set_output_hash(&task_id, &output_hash)?;
     let work_dir = parent_work_dir(state, &task_id);
     let cleanup = tokio::task::spawn_blocking(move || {
         if work_dir.exists() {
@@ -1325,12 +1382,11 @@ async fn schedule_resumed_mineru_part(
     semaphore: &Arc<Semaphore>,
     part: MinerUPartRecord,
 ) -> Result<()> {
-    if !state.conversion_priority.allows(&part.parent_task_id) {
+    if !state.conversion_priority.allows(&part.parent_task_id)
+        || !state.storage.claim_resumed_mineru_part(&part.id)?
+    {
         return Ok(());
     }
-    state
-        .storage
-        .set_mineru_part_status(&part.id, JobStatus::Processing, None)?;
     spawn_mineru_part(state, mineru, semaphore, part, true)?;
     Ok(())
 }
@@ -1338,7 +1394,7 @@ async fn schedule_resumed_mineru_part(
 fn spawn_mineru_part(
     state: &AppState,
     mineru: &MinerUClient,
-    semaphore: &Arc<Semaphore>,
+    _semaphore: &Arc<Semaphore>,
     part: MinerUPartRecord,
     resume_existing: bool,
 ) -> Result<()> {
@@ -1350,13 +1406,12 @@ fn spawn_mineru_part(
     };
     let state = state.clone();
     let mineru = mineru.clone();
-    let semaphore = semaphore.clone();
     tauri::async_runtime::spawn(async move {
         let result = tokio::select! {
             _ = control.cancelled() => Err(ProfileCancelled.into()),
             result = async {
             let _operation_permit = control.write_permit().await?;
-            let _permit = semaphore.acquire_owned().await?;
+            let _permit = mineru.cloud_semaphore().acquire_owned().await?;
             if state.storage.get_mineru_part(&part.id)?.is_none() {
                 return Ok(());
             }
@@ -1496,7 +1551,10 @@ async fn process_mineru_part(
             &submission.batch_id,
             &submission.data_id,
         )?;
-        if let Err(error) = mineru.upload(&upload_path, &submission.upload_url).await {
+        if let Err(error) = mineru
+            .upload(&upload_path, &submission.upload_url, &base_url)
+            .await
+        {
             state.storage.clear_mineru_part_submission(&part.id)?;
             return Err(error);
         }
@@ -1523,7 +1581,7 @@ async fn process_mineru_part(
         .set_mineru_part_status(&part.id, JobStatus::Downloading, None)?;
     let stage_dir = part_stage_dir(state, part);
     mineru
-        .download_to_stage(&result, &stage_dir, control)
+        .download_to_stage(&result, &stage_dir, &base_url, control)
         .await?;
     let current_parent = state.storage.get_task(&part.parent_task_id)?;
     let current_part = state.storage.get_mineru_part(&part.id)?;
@@ -1616,11 +1674,15 @@ async fn try_finalize_mineru_parent(state: &AppState, parent_task_id: &str) -> R
         let profile_for_write = profile.clone();
         let parent_for_write = parent.clone();
         let write_permit = control.write_permit().await?;
-        tokio::task::spawn_blocking(move || {
+        let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
             let _write_permit = write_permit;
-            write_multipart_artifact(&profile_for_write, &parent_for_write, &staged)
+            let written = write_multipart_artifact(&profile_for_write, &parent_for_write, &staged)?;
+            sha256_file(&written)
         })
         .await??;
+        state
+            .storage
+            .set_output_hash(parent_task_id, &output_hash)?;
         state
             .storage
             .set_status(parent_task_id, JobStatus::Completed, None)?;
@@ -1675,6 +1737,9 @@ async fn resume_interrupted(
     profile_id: Option<&str>,
 ) -> Result<()> {
     state.storage.reset_interrupted_parent_merges(profile_id)?;
+    state
+        .storage
+        .prepare_interrupted_mineru_parts_for_resume(profile_id)?;
     let profile_tasks = profile_id
         .map(|id| {
             state.storage.list_profile_tasks(id).map(|tasks| {
@@ -1688,6 +1753,7 @@ async fn resume_interrupted(
     let parts = state.storage.list_mineru_parts_with_statuses(&[
         JobStatus::Queued,
         JobStatus::Uploading,
+        JobStatus::WaitingMineru,
         JobStatus::Processing,
         JobStatus::Downloading,
         JobStatus::Completed,
@@ -1701,7 +1767,9 @@ async fn resume_interrupted(
         parents_to_finalize.insert(part.parent_task_id.clone());
         match part.status {
             JobStatus::Completed if part.artifact_ready => {}
-            JobStatus::Processing | JobStatus::Downloading if part.mineru_batch_id.is_some() => {
+            JobStatus::WaitingMineru | JobStatus::Processing | JobStatus::Downloading
+                if part.mineru_batch_id.is_some() =>
+            {
                 schedule_resumed_mineru_part(state, mineru, semaphore, part).await?;
             }
             JobStatus::Uploading => {
@@ -1772,7 +1840,7 @@ async fn resume_mineru(
     state: &AppState,
     mineru: &MinerUClient,
     active: &SharedActivePaths,
-    semaphore: &Arc<Semaphore>,
+    _semaphore: &Arc<Semaphore>,
     task: TaskRecord,
     request: ScheduleRequest,
 ) {
@@ -1801,13 +1869,12 @@ async fn resume_mineru(
     let state = state.clone();
     let mineru = mineru.clone();
     let active = active.clone();
-    let semaphore = semaphore.clone();
     tauri::async_runtime::spawn(async move {
         let result = tokio::select! {
             _ = control.cancelled() => Err(ProfileCancelled.into()),
             result = async {
             let _operation_permit = control.write_permit().await?;
-            let _permit = semaphore.acquire_owned().await?;
+            let _permit = mineru.cloud_semaphore().acquire_owned().await?;
             if !state.conversion_priority.allows(&task.id) { return Ok(()); }
             if state.storage.get_task(&task.id)?.is_none_or(|current| {
                 current.output_path != task.output_path || current.mineru_batch_id != task.mineru_batch_id
@@ -1844,16 +1911,21 @@ async fn resume_mineru(
                 .storage
                 .set_status(&task.id, JobStatus::Downloading, None)?;
             let stage_dir = parent_work_dir(&state, &task.id).join("single");
-            mineru.download_to_stage(&result, &stage_dir, &control).await?;
+            mineru
+                .download_to_stage(&result, &stage_dir, &base_url, &control)
+                .await?;
             verify_mineru_source_hash(&state, &task).await?;
             let profile_for_write = profile.clone();
             let task_for_write = task.clone();
             let write_permit = control.write_permit().await?;
-            tokio::task::spawn_blocking(move || {
+            let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
                 let _write_permit = write_permit;
-                write_staged_mineru_artifact(&profile_for_write, &task_for_write, &stage_dir)
+                let written =
+                    write_staged_mineru_artifact(&profile_for_write, &task_for_write, &stage_dir)?;
+                sha256_file(&written)
             })
             .await??;
+            state.storage.set_output_hash(&task.id, &output_hash)?;
             state
                 .storage
                 .set_status(&task.id, JobStatus::Completed, None)?;
@@ -2202,17 +2274,29 @@ async fn reconcile_missing_sources(state: &AppState, active: &SharedActivePaths)
                     continue;
                 }
             }
-            if active.lock().await.running.contains(source) {
+            if active.lock().await.running.contains(source)
+                || task.status == JobStatus::Converting
+                || state.storage.has_active_mineru_parts(&task.id)?
+            {
                 continue;
             }
+            let mut deleted_output = None;
             if let Some(output) = task.output_path.as_deref().map(Path::new) {
                 match profile.delete_policy {
                     DeletePolicy::Keep => {}
-                    DeletePolicy::Trash => remove_generated_output(&profile, output, true)?,
-                    DeletePolicy::Delete => remove_generated_output(&profile, output, false)?,
+                    DeletePolicy::Trash => {
+                        remove_generated_output(&profile, output, true)?;
+                        deleted_output = Some(output);
+                    }
+                    DeletePolicy::Delete => {
+                        remove_generated_output(&profile, output, false)?;
+                        deleted_output = Some(output);
+                    }
                 }
             }
-            state.storage.delete_task(&task.id)?;
+            state
+                .storage
+                .delete_task_with_tag_job(&task.id, deleted_output)?;
             let work_dir = parent_work_dir(state, &task.id);
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 if work_dir.exists()
@@ -2371,7 +2455,9 @@ mod tests {
         assert!(task.error.is_none());
         let output = output_path(&profile, &source).unwrap();
         let markdown = std::fs::read_to_string(output).unwrap();
-        assert!(markdown.contains("converter: anydoc"));
+        assert!(markdown.starts_with("---\nsource: "));
+        assert!(!markdown.contains("converter:"));
+        assert!(!markdown.contains("warnings:"));
         if let Ok(expected) = std::env::var("CPAHDOCS_DOC_EXPECTED") {
             assert!(markdown.contains(&expected));
         }
@@ -2406,7 +2492,11 @@ mod tests {
         assert_eq!(task.engine, ConversionEngine::Anydoc);
         let output = output_path(&profile, &source).unwrap();
         let markdown = std::fs::read_to_string(&output).unwrap();
-        assert!(markdown.contains("converter: anydoc"));
+        assert!(markdown.starts_with("---\nsource: \"document.docx\"\n---\n"));
+        assert!(!markdown.contains("source_sha256:"));
+        assert!(!markdown.contains("converter:"));
+        assert!(!markdown.contains("converted_at:"));
+        assert!(!markdown.contains("warnings:"));
         assert!(
             markdown.contains("document.assets/asset-0000.png"),
             "{markdown}"
@@ -2661,7 +2751,9 @@ mod tests {
         assert_eq!(task.status, JobStatus::Completed, "{:?}", task.error);
         assert_eq!(task.engine, ConversionEngine::Mineru);
         let markdown = std::fs::read_to_string(output_path(&profile, &source).unwrap()).unwrap();
-        assert!(markdown.contains("converter: mineru"));
+        assert!(markdown.starts_with("---\nsource: "));
+        assert!(!markdown.contains("converter:"));
+        assert!(!markdown.contains("warnings:"));
         assert!(markdown.contains("Both pages converted"));
         assert_eq!(semaphore.available_permits(), 1);
     }
@@ -3229,7 +3321,7 @@ mod tests {
         std::fs::write(input.join("客户乙").join("忽略.tmp"), b"tmp").unwrap();
         let profile = temporary_profile(&input, &output);
 
-        let files = scan_profile_tree(
+        let (files, _) = scan_profile_tree(
             &profile,
             &input,
             &crate::models::default_enabled_extensions(),

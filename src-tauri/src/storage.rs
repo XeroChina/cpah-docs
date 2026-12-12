@@ -8,7 +8,9 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod output_migration;
@@ -16,11 +18,45 @@ mod source_rename;
 pub(crate) use output_migration::output_directory_changes;
 pub(crate) use source_rename::{OUTPUT_ALREADY_EXISTS, renamed_directory_path};
 
+const MAX_POOLED_CONNECTIONS: usize = 8;
+
+pub(crate) struct PooledConnection {
+    connection: Option<Connection>,
+    pool: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Deref for PooledConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.connection.as_ref().expect("pooled connection active")
+    }
+}
+
+impl DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.connection.as_mut().expect("pooled connection active")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take()
+            && connection.is_autocommit()
+            && let Ok(mut pool) = self.pool.lock()
+            && pool.len() < MAX_POOLED_CONNECTIONS
+        {
+            pool.push(connection);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Storage {
     db_path: PathBuf,
     settings_path: PathBuf,
     settings_backup_path: PathBuf,
+    pool: Arc<Mutex<Vec<Connection>>>,
 }
 
 impl Storage {
@@ -31,17 +67,29 @@ impl Storage {
             db_path: data_dir.join("converter.db"),
             settings_path: data_dir.join("settings.json"),
             settings_backup_path: data_dir.join("settings.backup.json"),
+            pool: Arc::new(Mutex::new(Vec::new())),
         };
         storage.initialize_database()?;
         Ok(storage)
     }
 
-    fn open(&self) -> Result<Connection> {
+    fn open(&self) -> Result<PooledConnection> {
+        if let Ok(mut pool) = self.pool.lock()
+            && let Some(connection) = pool.pop()
+        {
+            return Ok(PooledConnection {
+                connection: Some(connection),
+                pool: self.pool.clone(),
+            });
+        }
         let connection = Connection::open(&self.db_path)
             .with_context(|| format!("无法打开任务数据库：{}", self.db_path.display()))?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(connection)
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+        Ok(PooledConnection {
+            connection: Some(connection),
+            pool: self.pool.clone(),
+        })
     }
 
     pub fn check_database(&self) -> Result<()> {
@@ -95,6 +143,7 @@ impl Storage {
                engine TEXT NOT NULL,
                status TEXT NOT NULL,
                output_path TEXT,
+               output_hash TEXT,
                error TEXT,
                mineru_batch_id TEXT,
                mineru_data_id TEXT,
@@ -107,6 +156,8 @@ impl Storage {
              );
              CREATE INDEX IF NOT EXISTS idx_tasks_profile ON tasks(profile_id);
              CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+             CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at);
+             CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
              CREATE TABLE IF NOT EXISTS mineru_parts (
                id TEXT PRIMARY KEY,
                parent_task_id TEXT NOT NULL,
@@ -132,6 +183,7 @@ impl Storage {
              );
              CREATE INDEX IF NOT EXISTS idx_mineru_parts_parent ON mineru_parts(parent_task_id);
              CREATE INDEX IF NOT EXISTS idx_mineru_parts_status ON mineru_parts(status);
+             CREATE INDEX IF NOT EXISTS idx_mineru_parts_status_updated ON mineru_parts(status, updated_at);
              CREATE TABLE IF NOT EXISTS tag_jobs (
                id TEXT PRIMARY KEY,
                profile_id TEXT NOT NULL,
@@ -151,7 +203,9 @@ impl Storage {
                updated_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_tag_jobs_profile ON tag_jobs(profile_id);
-             CREATE INDEX IF NOT EXISTS idx_tag_jobs_status ON tag_jobs(status);",
+             CREATE INDEX IF NOT EXISTS idx_tag_jobs_status ON tag_jobs(status);
+             CREATE INDEX IF NOT EXISTS idx_tag_jobs_updated_at ON tag_jobs(updated_at);
+             CREATE INDEX IF NOT EXISTS idx_tag_jobs_status_updated ON tag_jobs(status, updated_at);",
         )?;
         for (name, declaration) in [
             ("source_size", "INTEGER"),
@@ -161,6 +215,7 @@ impl Storage {
             ("mineru_total_pages", "INTEGER"),
             ("mineru_started_at", "TEXT"),
             ("ocr_required_hash", "TEXT"),
+            ("output_hash", "TEXT"),
         ] {
             ensure_column(&connection, "tasks", name, declaration)?;
         }
@@ -282,6 +337,7 @@ impl Storage {
                engine=excluded.engine,
                status=excluded.status,
                output_path=excluded.output_path,
+               output_hash=NULL,
                error=NULL,
                mineru_batch_id=NULL,
                mineru_data_id=NULL,
@@ -396,6 +452,7 @@ impl Storage {
                engine=excluded.engine,
                status=excluded.status,
                output_path=excluded.output_path,
+               output_hash=NULL,
                error=NULL,
                mineru_batch_id=NULL,
                mineru_data_id=NULL,
@@ -445,6 +502,15 @@ impl Storage {
         connection.execute(
             "UPDATE tasks SET status=?2, error=?3, updated_at=?4 WHERE id=?1",
             params![id, status.as_str(), error, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_output_hash(&self, id: &str, output_hash: &str) -> Result<()> {
+        let connection = self.open()?;
+        connection.execute(
+            "UPDATE tasks SET output_hash=?2 WHERE id=?1",
+            params![id, output_hash],
         )?;
         Ok(())
     }
@@ -768,9 +834,55 @@ impl Storage {
         Ok(())
     }
 
+    pub fn prepare_interrupted_mineru_parts_for_resume(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<usize> {
+        Ok(self.open()?.execute(
+            "UPDATE mineru_parts SET status=?1, error=NULL, updated_at=?2
+             WHERE status IN ('processing', 'downloading')
+               AND mineru_batch_id IS NOT NULL
+               AND (?3 IS NULL OR parent_task_id IN (SELECT id FROM tasks WHERE profile_id=?3))",
+            params![
+                JobStatus::WaitingMineru.as_str(),
+                Utc::now().to_rfc3339(),
+                profile_id,
+            ],
+        )?)
+    }
+
+    pub fn claim_resumed_mineru_part(&self, id: &str) -> Result<bool> {
+        let updated = self.open()?.execute(
+            "UPDATE mineru_parts SET status=?2, error=NULL, updated_at=?3
+             WHERE id=?1 AND status=?4",
+            params![
+                id,
+                JobStatus::Processing.as_str(),
+                Utc::now().to_rfc3339(),
+                JobStatus::WaitingMineru.as_str()
+            ],
+        )? == 1;
+        if updated && let Some(part) = self.get_mineru_part(id)? {
+            self.refresh_parent_part_summary(&part.parent_task_id)?;
+        }
+        Ok(updated)
+    }
+
+    pub fn has_active_mineru_parts(&self, parent_task_id: &str) -> Result<bool> {
+        let count: i64 = self.open()?.query_row(
+            "SELECT COUNT(*) FROM mineru_parts
+             WHERE parent_task_id=?1 AND status IN ('uploading', 'processing', 'downloading', 'converting')",
+            [parent_task_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn claim_parent_for_merge(&self, parent_task_id: &str) -> Result<bool> {
-        let connection = self.open()?;
-        let ready: i64 = connection.query_row(
+        let mut connection = self.open()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ready: i64 = transaction.query_row(
             "SELECT CASE WHEN COUNT(*) > 0
                          AND SUM(CASE WHEN status='completed' AND artifact_ready=1 THEN 1 ELSE 0 END)=COUNT(*)
                          THEN 1 ELSE 0 END
@@ -781,7 +893,7 @@ impl Storage {
         if ready == 0 {
             return Ok(false);
         }
-        Ok(connection.execute(
+        let claimed = transaction.execute(
             "UPDATE tasks SET status=?2, error=NULL, updated_at=?3
              WHERE id=?1 AND status=?4",
             params![
@@ -790,7 +902,9 @@ impl Storage {
                 Utc::now().to_rfc3339(),
                 JobStatus::WaitingParts.as_str()
             ],
-        )? == 1)
+        )? == 1;
+        transaction.commit()?;
+        Ok(claimed)
     }
 
     pub fn reset_interrupted_parent_merges(&self, profile_id: Option<&str>) -> Result<usize> {
@@ -853,7 +967,7 @@ impl Storage {
                         source_size, source_modified_ms, engine,
                         status, output_path, error, mineru_batch_id, mineru_data_id,
                         mineru_state, mineru_extracted_pages, mineru_total_pages,
-                        mineru_started_at, updated_at
+                        mineru_started_at, updated_at, output_hash
                  FROM tasks WHERE id=?1",
                 [id],
                 map_task,
@@ -870,7 +984,7 @@ impl Storage {
                         source_size, source_modified_ms, engine,
                         status, output_path, error, mineru_batch_id, mineru_data_id,
                         mineru_state, mineru_extracted_pages, mineru_total_pages,
-                        mineru_started_at, updated_at
+                        mineru_started_at, updated_at, output_hash
                  FROM tasks WHERE source_path=?1",
                 [source_path],
                 map_task,
@@ -886,7 +1000,7 @@ impl Storage {
                     source_size, source_modified_ms, engine,
                     status, output_path, error, mineru_batch_id, mineru_data_id,
                     mineru_state, mineru_extracted_pages, mineru_total_pages,
-                    mineru_started_at, updated_at
+                    mineru_started_at, updated_at, output_hash
              FROM tasks ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit as i64], map_task)?;
@@ -952,7 +1066,7 @@ impl Storage {
                     source_size, source_modified_ms, engine,
                     status, output_path, error, mineru_batch_id, mineru_data_id,
                     mineru_state, mineru_extracted_pages, mineru_total_pages,
-                    mineru_started_at, updated_at
+                    mineru_started_at, updated_at, output_hash
              FROM tasks WHERE profile_id=?1",
         )?;
         let rows = statement.query_map([profile_id], map_task)?;
@@ -972,7 +1086,7 @@ impl Storage {
                     source_size, source_modified_ms, engine,
                     status, output_path, error, mineru_batch_id, mineru_data_id,
                     mineru_state, mineru_extracted_pages, mineru_total_pages,
-                    mineru_started_at, updated_at
+                    mineru_started_at, updated_at, output_hash
              FROM tasks WHERE status IN ({placeholders}) ORDER BY updated_at ASC"
         );
         let connection = self.open()?;
@@ -1041,6 +1155,23 @@ impl Storage {
         Ok(())
     }
 
+    pub fn delete_task_with_tag_job(&self, id: &str, markdown_path: Option<&Path>) -> Result<()> {
+        let mut connection = self.open()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(path) = markdown_path {
+            let path_str = path.to_string_lossy();
+            transaction.execute(
+                "DELETE FROM tag_jobs WHERE markdown_path=?1",
+                [path_str.as_ref()],
+            )?;
+        }
+        transaction.execute("DELETE FROM mineru_parts WHERE parent_task_id=?1", [id])?;
+        transaction.execute("DELETE FROM tasks WHERE id=?1", [id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn delete_disabled_waiting_tasks(&self, enabled_extensions: &[String]) -> Result<()> {
         let enabled = enabled_extensions
             .iter()
@@ -1077,8 +1208,9 @@ impl Storage {
     }
 
     pub fn count_tag_jobs_with_statuses(&self, statuses: &[TagJobStatus]) -> Result<usize> {
+        let connection = self.open()?;
         count_statuses(
-            &self.open()?,
+            &connection,
             "tag_jobs",
             statuses.iter().map(TagJobStatus::as_str),
         )
@@ -1344,6 +1476,7 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
             rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, error.into())
         })?,
         output_path: row.get(9)?,
+        output_hash: row.get(18)?,
         error,
         error_code: guidance.as_ref().map(|value| value.code.to_string()),
         error_title: guidance.as_ref().map(|value| value.title.to_string()),
@@ -1429,6 +1562,7 @@ fn map_visible_mineru_part(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskReco
         source_modified_ms: row.get(21)?,
         engine: ConversionEngine::Mineru,
         output_path: None,
+        output_hash: None,
         tag_job_id: None,
         tag_status: None,
     })
@@ -1632,6 +1766,7 @@ mod tests {
 
         for expected in [
             "ocr_required_hash",
+            "output_hash",
             "source_size",
             "source_modified_ms",
             "mineru_state",
@@ -1966,5 +2101,89 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn interrupted_mineru_parts_prepare_for_resume_and_downloading_counts_as_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_path_buf()).unwrap();
+        let profile = WatchProfile {
+            id: "p-resume".to_string(),
+            name: "Resume".to_string(),
+            input_dir: dir.path().join("in").to_string_lossy().to_string(),
+            output_dir: dir.path().join("out").to_string_lossy().to_string(),
+            enabled: true,
+            delete_policy: Default::default(),
+            tagging: Default::default(),
+        };
+        let source = dir.path().join("in").join("big.pdf");
+        let output = dir.path().join("out").join("big.md");
+        let parent = storage
+            .prepare_task(
+                &profile,
+                &source,
+                Path::new("big.pdf"),
+                "hash-resume",
+                10,
+                100,
+                ConversionEngine::Mineru,
+                &output,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let plans = vec![
+            PdfPartPlan {
+                index: 1,
+                count: 2,
+                page_start: 1,
+                page_end: 100,
+                mode: MinerUPartMode::PageRanges,
+                input_path: None,
+            },
+            PdfPartPlan {
+                index: 2,
+                count: 2,
+                page_start: 101,
+                page_end: 200,
+                mode: MinerUPartMode::PageRanges,
+                input_path: None,
+            },
+        ];
+        let parts = storage
+            .replace_mineru_parts(&parent.id, "hash-resume", 200, &plans)
+            .unwrap();
+        storage
+            .set_mineru_part_submission(&parts[0].id, "batch-1", "data-1")
+            .unwrap();
+        storage
+            .set_mineru_part_status(&parts[0].id, JobStatus::Processing, None)
+            .unwrap();
+        storage
+            .set_mineru_part_submission(&parts[1].id, "batch-2", "data-2")
+            .unwrap();
+        storage
+            .set_mineru_part_status(&parts[1].id, JobStatus::Downloading, None)
+            .unwrap();
+
+        assert!(storage.has_active_mineru_parts(&parent.id).unwrap());
+
+        // On restart, interrupted parts with batch IDs move atomically to WaitingMineru
+        // while keeping batch/data IDs so claim_resumed_mineru_part claims each once.
+        assert_eq!(
+            storage
+                .prepare_interrupted_mineru_parts_for_resume(Some(&profile.id))
+                .unwrap(),
+            2
+        );
+        assert!(!storage.has_active_mineru_parts(&parent.id).unwrap());
+        assert!(storage.claim_resumed_mineru_part(&parts[0].id).unwrap());
+        assert!(!storage.claim_resumed_mineru_part(&parts[0].id).unwrap());
+        assert!(storage.claim_resumed_mineru_part(&parts[1].id).unwrap());
+        assert!(!storage.claim_resumed_mineru_part(&parts[1].id).unwrap());
+
+        let claimed0 = storage.get_mineru_part(&parts[0].id).unwrap().unwrap();
+        assert_eq!(claimed0.mineru_batch_id.as_deref(), Some("batch-1"));
+        assert_eq!(claimed0.mineru_data_id.as_deref(), Some("data-1"));
     }
 }

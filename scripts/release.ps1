@@ -64,14 +64,8 @@ try {
     npm.cmd run build
     if ($LASTEXITCODE -ne 0) { throw "Frontend production build failed" }
 
-    npm.cmd run test:files
-    if ($LASTEXITCODE -ne 0) { throw "File browser tests failed" }
-
-    npm.cmd run test:tag-import
-    if ($LASTEXITCODE -ne 0) { throw "Category import tests failed" }
-
-    npm.cmd run test:i18n
-    if ($LASTEXITCODE -ne 0) { throw "Internationalization tests failed" }
+    npm.cmd test
+    if ($LASTEXITCODE -ne 0) { throw "Frontend tests failed" }
 
     cargo test --manifest-path src-tauri/Cargo.toml --all-targets
     if ($LASTEXITCODE -ne 0) { throw "Rust tests failed" }
@@ -112,8 +106,24 @@ try {
         Remove-Item -LiteralPath $artifactDirectory -Recurse -Force
     }
     New-Item -ItemType Directory -Path $artifactDirectory -Force | Out-Null
+    $peStream = [System.IO.File]::OpenRead($sourceExe)
+    try {
+        $reader = [System.IO.BinaryReader]::new($peStream)
+        $peStream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        $peStream.Position = $peOffset + 4
+        $machine = $reader.ReadUInt16()
+    }
+    finally {
+        $peStream.Dispose()
+    }
+    $arch = switch ($machine) {
+        0x8664 { "x64" }
+        0xAA64 { "arm64" }
+        default { throw ("Unsupported Windows PE machine architecture: 0x{0:X4}" -f $machine) }
+    }
 
-    $portableFolderName = "CPAH-Docs-v$packageVersion-windows-x64"
+    $portableFolderName = "CPAH-Docs-v$packageVersion-windows-$arch"
     $portableRoot = Join-Path $artifactDirectory $portableFolderName
     $programDirectory = Join-Path $portableRoot "Program"
     $dataDirectory = Join-Path $portableRoot "Data"
@@ -126,7 +136,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $projectRoot "LICENSE") -Destination (Join-Path $portableRoot "LICENSE.txt") -Force
     Copy-Item -LiteralPath $thirdPartyLicensesPath -Destination (Join-Path $portableRoot "THIRD_PARTY_LICENSES.md") -Force
 
-    $artifactName = "CPAH-Docs-v$packageVersion-windows-x64-portable.zip"
+    $artifactName = "CPAH-Docs-v$packageVersion-windows-$arch-portable.zip"
     $artifactPath = Join-Path $artifactDirectory $artifactName
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
@@ -141,7 +151,7 @@ try {
     Copy-Item -LiteralPath $thirdPartyLicensesPath -Destination (Join-Path $artifactDirectory "THIRD_PARTY_LICENSES.md") -Force
 
     $hash = Get-Sha256Hex $artifactPath
-    Set-Content -LiteralPath (Join-Path $artifactDirectory "SHA256SUMS.txt") -Value "$hash  $artifactName" -Encoding ascii
+    [System.IO.File]::WriteAllText((Join-Path $artifactDirectory "SHA256SUMS.txt"), "$hash  $artifactName`n", [System.Text.ASCIIEncoding]::new())
     Write-Host "Release artifact: $artifactPath"
     Write-Host "SHA-256: $hash"
 }

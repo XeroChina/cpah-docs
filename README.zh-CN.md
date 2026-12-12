@@ -48,15 +48,14 @@
 
 ```yaml
 ---
-source: example.pdf
-converter: mineru
+source: "example.pdf"
 cpah_categories:
   - 培训材料
   - AI审计
 ---
 ```
 
-已有合法 YAML 的其他字段、注释、正文、UTF-8 BOM 和换行风格会保留。YAML 非法或分类期间文件被修改时不会覆盖原文件。
+转换生成的 Markdown 表头仅保留 `source` 字段（启用分类后追加 `cpah_categories`）；若转换过程出现真实异常（如图片缺失、编码回退或单元格错误等），会去重汇总并按上限截断后追加到 Markdown 正文尾部并写入运行日志，不再堆入 YAML 表头。已有合法 YAML 的其他字段、注释、正文、UTF-8 BOM 和换行风格会保留。YAML 非法或分类期间文件被修改时不会覆盖原文件。
 
 ### 批量导入候选类别
 
@@ -122,12 +121,12 @@ cpah_categories:
 
 | 模型类型 | 接口与配置 |
 | --- | --- |
-| 大语言模型（默认） | OpenAI Chat Completions Tool Calling 兼容接口；沿用原有读取文档和提交标签的工具调用流程。 |
+| 大语言模型（默认） | OpenAI Chat Completions Tool Calling 兼容接口；自动跳过开头整块 YAML frontmatter 并单独传递来源路径，沿用原有读取正文和提交标签的工具调用流程。 |
 | 决策模型 | System One 兼容接口。阿里百炼示例 Base URL：`https://<业务空间ID>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`，模型：`decision-model-preview`；Jev 示例：`https://api.typesafe.ai/v1`，模型：`jev-latest`。也支持完整的 `/systemone` 地址。 |
 
 切换类型后需填写对应服务的连接参数并保存；当前保存一组分类模型配置，API Key 留空会继续使用已保存的 Key。已有配置未记录模型类型时按大语言模型处理。保存或测试连接不会自动启动已停止的分类队列；已完成文档需要在分类任务页手动重新分类。
 
-决策模型由程序提交最多前 32 KiB 的 Markdown（去除已有 `cpah_categories`），长文档会标记为截断，读取量可在任务详情查看。单分类使用 `choice`（最多 254 个自定义类别，另加“未分类”）；多分类对每个标签使用独立的 `noul` 判断，每批最多 16 个问题，匹配概率高于 0.5 时选中，没有命中则写入“未分类”。0.5 是选择边界，不代表准确率保证。所有批次成功且结果合法后才写入文件；仍会检查原文件是否被修改，并保留其他 YAML 字段及正文。连接测试只提交内置示例，验证单分类与多标签判断能力。
+决策模型由程序提交最多前 32 KiB 的 Markdown 正文（自动跳过开头的整块 YAML frontmatter，并单独传递来源路径），长文档会标记为截断，读取量可在任务详情查看。单分类使用 `choice`（最多 254 个自定义类别，另加“未分类”）；多分类对每个标签使用独立的 `noul` 判断，每批最多 16 个问题，匹配概率高于 0.5 时选中，没有命中则写入“未分类”。0.5 是选择边界，不代表准确率保证。所有批次成功且结果合法后才写入文件；仍会检查原文件是否被修改，并保留其他 YAML 字段及正文。连接测试只提交内置示例，验证单分类与多标签判断能力。
 
 点击窗口关闭按钮只会隐藏到 Windows 系统托盘或 macOS 菜单栏；需要完全关闭时，请使用图标菜单中的“退出”。
 
@@ -147,7 +146,7 @@ npm run tauri dev
 ```shell
 npm run build
 npm test
-npm run test:files
+npm run prepare:qpdf
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
@@ -175,6 +174,6 @@ Windows 生成 `release/CPAH-Docs-v<版本>-windows-x64.exe`；macOS 生成 `rel
 - 项目原创代码采用 [MIT License](LICENSE)，第三方组件许可与声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 - 参与开发请阅读 [贡献指南](CONTRIBUTING.zh-CN.md)、[社区行为准则](CODE_OF_CONDUCT.zh-CN.md) 和 [翻译维护说明](docs/internationalization.md)，欢迎中文或英文贡献。
 - 安全漏洞请按照 [安全策略](SECURITY.zh-CN.md) 私下报告，不要发布包含凭据或真实文档的公开 Issue。
-- CI 会在 Windows 和 macOS 上自动构建前端，并执行 Rust 格式、测试和 Clippy 检查；依赖安全检查每周运行。
+- CI 会在 Windows 和 macOS 上自动构建前端，并执行 Rust 格式、测试和 Clippy 检查；依赖安全检查可通过 GitHub Actions（`security.yml`）手动触发。
 
 CPAH Docs 与 MinerU、OpenAI 及其他模型服务提供方不存在隶属或官方合作关系。使用云端解析或模型分类前，请自行确认对应服务条款、数据处理规则与费用。

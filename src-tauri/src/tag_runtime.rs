@@ -69,7 +69,20 @@ async fn run(
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<Event>| match result {
             Ok(event) => {
+                if matches!(event.kind, notify::EventKind::Remove(_)) {
+                    return;
+                }
                 for path in event.paths {
+                    if is_excluded_markdown(&path)
+                        || path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name.eq_ignore_ascii_case(crate::knowledge_index::INDEX_FILE_NAME)
+                            })
+                    {
+                        continue;
+                    }
                     let _ = event_sender.send(TagRuntimeMessage::Path { path, force: false });
                 }
             }
@@ -77,9 +90,15 @@ async fn run(
         })?;
     let active = Arc::new(Mutex::new(ActiveTagJobs::default()));
     let mut watched_roots = Vec::new();
-    reload_watches(&state, &mut watcher, &mut watched_roots).await?;
-    queue_unknown_markdown(&state, &active).await?;
-    pump_queue(&state, &active, &sender).await?;
+    if let Err(error) = reload_watches(&state, &mut watcher, &mut watched_roots).await {
+        tracing::error!(error = %format!("{error:#}"), "tag watcher initial reload failed");
+    }
+    if let Err(error) = queue_unknown_markdown(&state, &active).await {
+        tracing::error!(error = %format!("{error:#}"), "tag initial output scan failed");
+    }
+    if let Err(error) = pump_queue(&state, &active, &sender).await {
+        tracing::error!(error = %format!("{error:#}"), "tag initial queue pump failed");
+    }
 
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     interval.tick().await;
@@ -228,19 +247,50 @@ async fn reload_watches(
     watcher: &mut RecommendedWatcher,
     watched_roots: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    for root in watched_roots.drain(..) {
-        let _ = watcher.unwatch(&root);
-    }
     let settings = state.settings.read().await.clone();
-    if classification_is_blocked_by_flags(settings.paused, settings.classification_paused) {
-        return Ok(());
-    }
-    for profile in settings.profiles.into_iter().filter(classification_enabled) {
-        let root = PathBuf::from(profile.output_dir);
-        if root.is_dir() {
-            watcher.watch(&root, RecursiveMode::Recursive)?;
-            watched_roots.push(root);
+    let desired =
+        if classification_is_blocked_by_flags(settings.paused, settings.classification_paused) {
+            Vec::new()
+        } else {
+            settings
+                .profiles
+                .into_iter()
+                .filter(classification_enabled)
+                .map(|profile| (PathBuf::from(&profile.output_dir), profile))
+                .filter(|(root, _)| root.is_dir())
+                .collect::<Vec<_>>()
+        };
+
+    watched_roots.retain(|root| {
+        if desired.iter().any(|(desired_root, _)| desired_root == root) {
+            return true;
         }
+        match watcher.unwatch(root) {
+            Ok(()) => false,
+            Err(error) if matches!(&error.kind, notify::ErrorKind::WatchNotFound) => false,
+            Err(error) => {
+                tracing::warn!(output_root = %root.display(), error = %error, "tag watch removal failed; will retry");
+                true
+            }
+        }
+    });
+    let mut watch_errors = Vec::new();
+    for (root, profile) in desired {
+        if watched_roots.contains(&root) {
+            continue;
+        }
+        match watcher.watch(&root, RecursiveMode::Recursive) {
+            Ok(()) => watched_roots.push(root),
+            Err(error) => {
+                tracing::warn!(profile_id = %profile.id, output_root = %root.display(), error = %error, "tag watch registration failed; continuing other profiles");
+                watch_errors.push(format!("分类目录监听失败（{}）：{error}", profile.name));
+            }
+        }
+    }
+    if watch_errors.is_empty() {
+        state.clear_tag_runtime_error();
+    } else {
+        state.set_tag_runtime_error(watch_errors.join("；"));
     }
     Ok(())
 }
@@ -258,16 +308,29 @@ async fn queue_unknown_markdown(state: &AppState, active: &SharedActive) -> Resu
         .filter(|profile| classification_enabled(profile))
         .cloned()
         .collect::<Vec<_>>();
-    let files = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        for profile in profiles {
-            files.extend(discover_markdown_files(&profile)?);
+    for profile in profiles {
+        let profile_name = profile.name.clone();
+        let profile_for_scan = profile.clone();
+        let files = match tokio::task::spawn_blocking(move || {
+            discover_markdown_files(&profile_for_scan)
+        })
+        .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(error)) => {
+                tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "tag output scan failed; continuing other profiles");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(profile = %profile_name, error = %error, "tag output scan task failed; continuing other profiles");
+                continue;
+            }
+        };
+        for path in files {
+            if let Err(error) = enqueue_path(state, active, path, false).await {
+                tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "failed to enqueue discovered markdown");
+            }
         }
-        Ok(files)
-    })
-    .await??;
-    for path in files {
-        enqueue_path(state, active, path, false).await?;
     }
     Ok(())
 }
@@ -285,29 +348,45 @@ async fn queue_actionable_markdown(state: &AppState, active: &SharedActive) -> R
         .filter(|profile| classification_enabled(profile))
         .cloned()
         .collect::<Vec<_>>();
-    let files = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        for profile in profiles {
-            files.extend(discover_markdown_files(&profile)?);
-        }
-        Ok(files)
-    })
-    .await??;
-
-    for path in files {
-        let settings = state.settings.read().await.clone();
-        let Some(profile) = matching_output_profile(&settings.profiles, &path) else {
-            continue;
+    for profile in profiles {
+        let profile_name = profile.name.clone();
+        let profile_for_scan = profile.clone();
+        let files = match tokio::task::spawn_blocking(move || {
+            discover_markdown_files(&profile_for_scan)
+        })
+        .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(error)) => {
+                tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "tag actionable scan failed; continuing other profiles");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(profile = %profile_name, error = %error, "tag actionable scan task failed; continuing other profiles");
+                continue;
+            }
         };
         let current_schema = schema_hash(&profile.tagging)?;
-        match state.storage.find_tag_job_by_path(&path)? {
-            None => enqueue_path(state, active, path, false).await?,
-            Some(job)
-                if should_requeue_when_started(&job.status, &job.schema_hash, &current_schema) =>
-            {
-                enqueue_path(state, active, path, true).await?
+        for path in files {
+            match state.storage.find_tag_job_by_path(&path)? {
+                None => {
+                    if let Err(error) = enqueue_path(state, active, path, false).await {
+                        tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "failed to enqueue new markdown");
+                    }
+                }
+                Some(job)
+                    if should_requeue_when_started(
+                        &job.status,
+                        &job.schema_hash,
+                        &current_schema,
+                    ) =>
+                {
+                    if let Err(error) = enqueue_path(state, active, path, true).await {
+                        tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "failed to requeue actionable markdown");
+                    }
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
     }
     Ok(())
@@ -325,7 +404,7 @@ async fn handle_path(
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Ok(());
     };
-    if metadata.file_type().is_symlink() {
+    if crate::fs_guard::is_link_or_reparse_point(&metadata) {
         return Ok(());
     }
     if metadata.is_dir() {
@@ -354,7 +433,10 @@ async fn enqueue_path(
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Ok(());
     };
-    if !metadata.is_file() || metadata.file_type().is_symlink() || !is_markdown_path(&path) {
+    if !metadata.is_file()
+        || crate::fs_guard::is_link_or_reparse_point(&metadata)
+        || !is_markdown_path(&path)
+    {
         return Ok(());
     }
     let path = dunce::canonicalize(path)?;
@@ -511,7 +593,6 @@ async fn pump_queue(
     {
         return Ok(());
     }
-    let api_key = AppState::read_agent_api_key()?;
     let concurrency = settings.agent.concurrency.clamp(1, 4) as usize;
     let available = concurrency.saturating_sub(active.lock().await.paths.len());
     if available == 0 {
@@ -520,6 +601,10 @@ async fn pump_queue(
     let queued = state
         .storage
         .list_tag_jobs_with_statuses(&[TagJobStatus::Queued])?;
+    if queued.is_empty() {
+        return Ok(());
+    }
+    let api_key = AppState::read_agent_api_key()?;
     let mut started = 0;
     for job in queued {
         if !state.classification_priority.allows(&job.id) {
@@ -679,9 +764,15 @@ fn discover_tree(profile: &WatchProfile, start: &Path) -> Result<Vec<PathBuf>> {
         anyhow::bail!("分类扫描目录不在输出范围内：{}", start.display());
     }
     let mut files = Vec::new();
-    for entry in WalkDir::new(start).follow_links(false) {
+    for entry in WalkDir::new(start)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !crate::fs_guard::is_walkdir_link_or_reparse(entry)
+        })
+    {
         let entry = entry?;
-        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+        if crate::fs_guard::is_walkdir_link_or_reparse(&entry) || !entry.file_type().is_file() {
             continue;
         }
         if !is_markdown_path(entry.path())

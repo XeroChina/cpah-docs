@@ -274,6 +274,23 @@ impl AppState {
         self.classification_paused.store(paused, Ordering::Relaxed);
     }
 
+    pub async fn shutdown_and_wait(&self, timeout: std::time::Duration) {
+        let controls = self
+            .profile_controls
+            .lock()
+            .map(|map| map.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for control in &controls {
+            control.cancel();
+        }
+        let _ = tokio::time::timeout(timeout, async {
+            for control in &controls {
+                control.wait_for_writers().await;
+            }
+        })
+        .await;
+    }
+
     pub fn profile_control(&self, profile_id: &str) -> Option<ProfileRuntimeControl> {
         self.profile_controls
             .lock()
@@ -364,6 +381,13 @@ impl AppState {
             .clone()
     }
 
+    pub fn clear_tag_runtime_error(&self) {
+        *self
+            .tag_runtime_error
+            .lock()
+            .expect("tag runtime health lock poisoned") = None;
+    }
+
     pub fn set_index_runtime_error(&self, error: String) {
         *self
             .index_runtime_error
@@ -409,6 +433,14 @@ impl AppState {
         }
         let entry = keyring::Entry::new(KEYRING_SERVICE, AGENT_KEYRING_USER)?;
         entry.set_password(token).context("无法写入系统凭据库")
+    }
+
+    pub fn delete_agent_api_key() -> Result<()> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, AGENT_KEYRING_USER)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error).context("无法回滚系统凭据库"),
+        }
     }
 }
 
